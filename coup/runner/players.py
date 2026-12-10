@@ -164,6 +164,7 @@ class SandboxPlayer(Player):
         super().__init__(name, timeout)
         self.path = path
         self.proc: subprocess.Popen[str] | None = None
+        self._lines: queue.Queue[str] | None = None
         self._next_id = 1
         self._start: tuple[PlayerView, int] | None = None
         self._start_sent = False
@@ -317,6 +318,9 @@ class SandboxPlayer(Player):
             env=env,
         )
         self.stderr_tail = ""
+        # One reader per process; a thread per call cost more than the call itself.
+        self._lines = queue.Queue()
+        threading.Thread(target=_pump_stdout, args=(self.proc, self._lines), daemon=True).start()
         threading.Thread(target=self._pump_stderr, daemon=True).start()
 
     def _pump_stderr(self) -> None:
@@ -357,7 +361,7 @@ class SandboxPlayer(Player):
             return "error", str(exc)
         limit = self.timeout if timeout is None else timeout
         started = time.perf_counter()
-        line = _readline(self.proc, limit)
+        line = _readline(self._lines, limit)
         elapsed = time.perf_counter() - started
         self.decision_time += elapsed
         self.decisions += 1
@@ -399,25 +403,25 @@ class SandboxPlayer(Player):
             return
 
 
-def _readline(proc: subprocess.Popen[str], timeout: float) -> str | None:
-    if proc.stdout is None:
-        return ""
-    mailbox: queue.Queue[str | Exception] = queue.Queue()
+def _pump_stdout(proc: subprocess.Popen[str], lines: queue.Queue[str]) -> None:
+    """Forward worker replies; an empty string means the process is gone."""
 
-    def read() -> None:
-        try:
-            mailbox.put(proc.stdout.readline() if proc.stdout is not None else "")
-        except Exception as exc:
-            mailbox.put(exc)
-
-    threading.Thread(target=read, daemon=True).start()
     try:
-        item = mailbox.get(timeout=timeout)
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                lines.put(line)
+    except Exception:
+        pass
+    lines.put("")
+
+
+def _readline(lines: queue.Queue[str] | None, timeout: float) -> str | None:
+    if lines is None:
+        return ""
+    try:
+        return lines.get(timeout=timeout)
     except queue.Empty:
         return None
-    if isinstance(item, Exception):
-        return ""
-    return item
 
 
 @dataclass(frozen=True)
