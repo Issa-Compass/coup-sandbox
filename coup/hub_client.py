@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import secrets
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +42,9 @@ RESERVED_NAMES = {
 DEFAULT_TIMEOUT = 30.0
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLAYER_FILE = REPO_ROOT / ".coup-player.json"
+# One kept-alive connection per hub per thread: a match makes ~150 calls, and a
+# fresh TLS handshake per call more than doubled each call's latency.
+_CONNECTIONS = threading.local()
 
 
 def load_repo_dotenv(path: Path | None = None) -> None:
@@ -95,6 +100,16 @@ def require_master_url() -> str:
     if not url:
         raise HubError("set COUP_MASTER_URL to the coup-master base URL")
     return url
+
+
+def _player_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Headers for player routes. The hub requires the player key on list and sessions."""
+
+    headers = dict(extra or {})
+    key = os.environ.get("COUP_MASTER_API_KEY", "").strip()
+    if key:
+        headers["X-API-Key"] = key
+    return headers
 
 
 def _admin_key(api_key: str | None = None) -> str:
@@ -227,7 +242,7 @@ def ping_hub(base_url: str | None = None, timeout: float = 5.0) -> dict[str, Any
 
 def list_remote_agents(base_url: str | None = None, timeout: float = DEFAULT_TIMEOUT) -> list[HubAgent]:
     base = (base_url or require_master_url()).rstrip("/")
-    payload = _request_json("GET", f"{base}/v1/agents", timeout=timeout)
+    payload = _request_json("GET", f"{base}/v1/agents", headers=_player_headers(), timeout=timeout)
     agents = payload.get("agents")
     if not isinstance(agents, list):
         raise HubError("master returned unexpected list payload")
@@ -334,7 +349,7 @@ def start_session(
         "POST",
         f"{base}/v1/sessions",
         data=json.dumps({"agents": list(names)}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=_player_headers({"Content-Type": "application/json"}),
         timeout=timeout,
     )
     session_id = payload.get("session_id")
@@ -360,7 +375,7 @@ def session_act(
         "POST",
         f"{base}/v1/sessions/{urllib.parse.quote(session_id)}/act",
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=_player_headers({"Content-Type": "application/json"}),
         timeout=timeout,
     )
 
@@ -375,6 +390,7 @@ def close_session(
     _request_bytes(
         "DELETE",
         f"{base}/v1/sessions/{urllib.parse.quote(session_id)}",
+        headers=_player_headers(),
         timeout=timeout,
     )
 
@@ -476,26 +492,86 @@ def _request_bytes(
     headers: dict[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> bytes:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in {"http", "https"} or parts.scheme in urllib.request.getproxies():
+        return _request_bytes_urllib(method, url, data=data, headers=headers, timeout=timeout)
+    status, reason, body = _keepalive_request(parts, method, data, headers or {}, timeout)
+    if status >= 400:
+        raise _hub_error(status, reason, body)
+    return body
+
+
+def _keepalive_request(
+    parts: urllib.parse.SplitResult,
+    method: str,
+    data: bytes | None,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, str, bytes]:
+    pool: dict[tuple[str, str], http.client.HTTPConnection] = _CONNECTIONS.__dict__.setdefault("pool", {})
+    key = (parts.scheme, parts.netloc)
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    for attempt in (0, 1):
+        conn = pool.get(key)
+        reused = conn is not None
+        if conn is None:
+            factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+            conn = pool[key] = factory(parts.netloc, timeout=timeout)
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.reason, resp.read()
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError) as exc:
+            conn.close()
+            pool.pop(key, None)
+            # The server closed an idle kept-alive connection; the request never ran.
+            if reused and attempt == 0:
+                continue
+            raise HubError(f"cannot reach master: {exc}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
+            pool.pop(key, None)
+            raise HubError(f"cannot reach master: {exc}") from exc
+    raise AssertionError("unreachable")
+
+
+def _request_bytes_urllib(
+    method: str,
+    url: str,
+    *,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> bytes:
+    """Used when a proxy is configured; http.client does not read proxy settings."""
+
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        issues: list[str] = []
-        message = body.strip() or exc.reason
-        try:
-            parsed = json.loads(body)
-            detail = parsed.get("detail", parsed)
-            if isinstance(detail, dict):
-                message = str(detail.get("error") or message)
-                raw_issues = detail.get("issues") or []
-                if isinstance(raw_issues, list):
-                    issues = [str(item) for item in raw_issues]
-            elif isinstance(detail, str):
-                message = detail
-        except json.JSONDecodeError:
-            pass
-        raise HubError(message, status=exc.code, issues=issues) from exc
+        raise _hub_error(exc.code, str(exc.reason), exc.read()) from exc
     except urllib.error.URLError as exc:
         raise HubError(f"cannot reach master: {exc.reason}") from exc
+
+
+def _hub_error(status: int, reason: str, raw: bytes) -> HubError:
+    body = raw.decode("utf-8", errors="replace")
+    issues: list[str] = []
+    message = body.strip() or reason
+    try:
+        parsed = json.loads(body)
+        detail = parsed.get("detail", parsed)
+        if isinstance(detail, dict):
+            message = str(detail.get("error") or message)
+            raw_issues = detail.get("issues") or []
+            if isinstance(raw_issues, list):
+                issues = [str(item) for item in raw_issues]
+        elif isinstance(detail, str):
+            message = detail
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    return HubError(message, status=status, issues=issues)

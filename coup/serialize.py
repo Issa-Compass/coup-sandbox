@@ -53,14 +53,29 @@ TUPLE_FIELDS = {
 }
 
 
+# Every view carries the whole history, so the same frozen Event objects are
+# serialized again on each call. Reuse their payloads, keyed by identity.
+_EVENT_PAYLOADS: dict[int, tuple[Any, dict[str, Any]]] = {}
+_EVENT_PAYLOADS_MAX = 50_000
+
+
 def to_data(obj: Any) -> Any:
     if hasattr(obj, "value") and obj.__class__.__name__ in ENUMS:
         return {"_enum": obj.__class__.__name__, "value": obj.value}
     type_name = obj.__class__.__name__
+    if type_name == "Event":
+        cached = _EVENT_PAYLOADS.get(id(obj))
+        if cached is not None and cached[0] is obj:
+            return cached[1]
     if type_name in DATACLASSES:
         payload: dict[str, Any] = {"_type": type_name}
         for key, value in vars(obj).items():
             payload[key] = to_data(value)
+        if type_name == "Event":
+            if len(_EVENT_PAYLOADS) >= _EVENT_PAYLOADS_MAX:
+                _EVENT_PAYLOADS.clear()
+            # Holding obj keeps its id from being reused by a different object.
+            _EVENT_PAYLOADS[id(obj)] = (obj, payload)
         return payload
     if isinstance(obj, tuple | list):
         return [to_data(item) for item in obj]
