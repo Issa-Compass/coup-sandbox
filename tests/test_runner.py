@@ -6,6 +6,8 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from coup.agent_api import Agent, Action, ActionType
 from coup.engine.rules import placement_points
 from coup.runner.catalog import EXAMPLES, safe_branch_name
@@ -13,7 +15,7 @@ from coup.runner.load_agent import load_agent_class
 from coup.runner.match import play_game
 from coup.runner.players import SandboxPlayer, open_player
 from coup.runner.schedule import build_tables, choose_sizes
-from coup.runner.static_check import static_issues
+from coup.runner.static_check import static_issues, validate_source
 from coup.runner.testing import evaluate
 from scripts.ci_submissions import submission_dirs
 
@@ -778,3 +780,34 @@ def test_public_ids_hide_real_names_across_games():
     assert "memo" not in memo.ids
     assert "other" not in memo.opponents
     assert set(memo.standings_names) <= {alpha_uid, beta_uid}
+
+
+ESCAPES = {
+    "module attribute": "typing.sys.modules",
+    "private module attribute": "random._os",
+    "from-import of a module handle": None,
+    "aliased builtin": None,
+    "attrgetter": "operator.attrgetter(\"sys\")(typing)",
+    "Formatter.get_field": "string.Formatter().get_field(\"0.sys\", [typing], {})",
+    "generator frame": "(x for x in [1]).gi_frame.f_globals",
+    "transitive module": "dataclasses.inspect",
+    "get_type_hints": "typing.get_type_hints(self)",
+}
+ESCAPE_BODIES = {
+    "from-import of a module handle": "        from typing import sys\n        return sys",
+    "aliased builtin": "        g = getattr\n        return g(typing, \"sys\")",
+    "match class attribute": "        match typing:\n            case object(sys=s):\n                return s",
+}
+
+
+@pytest.mark.parametrize("label", sorted(set(ESCAPES) | set(ESCAPE_BODIES)))
+def test_static_check_blocks_stdlib_escapes(label):
+    body = ESCAPE_BODIES.get(label) or f"        return {ESCAPES[label]}"
+    source = (
+        "import dataclasses, operator, random, string, typing\n"
+        "from coup.agent_api import Agent\n\n"
+        "class Bot(Agent):\n"
+        "    def choose_action(self, view):\n"
+        f"{body}\n"
+    )
+    assert validate_source(source), label
