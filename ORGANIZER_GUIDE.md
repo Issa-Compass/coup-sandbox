@@ -27,7 +27,7 @@ COUP_MASTER_API_KEY=…
 
 Keep the API key out of the public repo, chat logs, and screenshots. Ship placeholders only in `.env.example`.
 
-`COUP_MASTER_API_KEY` is the player upload key. It cannot download, approve, or reject agents. Organizer commands (`collect_submissions.py`, `hub.py queue|pull-queue|approve|reject`) need a separate `COUP_MASTER_ADMIN_KEY`. Put that one only in your own `.env` or shell, never in the file you hand to players.
+`COUP_MASTER_API_KEY` is the player key. Players need it to submit and to list and play agents in The Arena. It cannot download, approve, or reject agents. Organizer commands (`collect_submissions.py`, `hub.py queue|pull-queue|approve|reject`) need a separate `COUP_MASTER_ADMIN_KEY`. Put that one only in your own `.env` or shell, never in the file you hand to players.
 
 Players see other submissions in the dashboard’s **The Arena** and can play them. The hub runs those bots and returns moves only; agent files never reach player machines.
 
